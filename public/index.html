@@ -3938,17 +3938,15 @@ async function handleDataFileUpload(e) {
       if (buf.byteLength < 4 || signature[0] !== 0x50 || signature[1] !== 0x4b) {
         throw new Error('File không đúng định dạng XLSX. Hãy chọn file .xlsx gốc, không phải .xls hoặc file đã đổi đuôi.');
       }
-      overlayTitle.textContent = `Đang phân tích & đồng bộ ${file.name}...`;
-      const kvUploadPromise = uploadSharedFileToKV('sku', buf, file.name);
+      overlayTitle.textContent = `Đang tải ${file.name} lên dữ liệu dùng chung...`;
+      const uploadedMeta = await uploadSharedFileToKV('sku', buf, file.name);
+      overlayTitle.textContent = `Đang phân tích Excel (${file.name})...`;
       const { pairs, productRows, sheetName } = await parseXlsxFile(buf);
       if (pairs.length > 0) {
         await buildIndexes(pairs);
-        overlayTitle.textContent = `Đang hoàn tất đồng bộ Cloudflare KV (${file.name})...`;
-        const uploadedMeta = await kvUploadPromise;
         await saveSharedSkuDataset(pairs, sharedBuffer, file.name, productRows, uploadedMeta);
         showToast(`Đã nạp ${pairs.length.toLocaleString('vi-VN')} mã SKU từ sheet "${sheetName}" (${file.name}) – dùng chung cho 4 tab`);
       } else {
-        await kvUploadPromise.catch(() => {});
         showToast('Không đọc được dữ liệu SKU từ file Excel này.');
       }
     } else {
@@ -6502,13 +6500,12 @@ async function handlePriceDbUpload(e) {
       if (buf.byteLength < 4 || signature[0] !== 0x50 || signature[1] !== 0x4b) {
         throw new Error('File không đúng định dạng XLSX. Hãy chọn file .xlsx gốc.');
       }
-      overlayTitle.textContent = `Đang phân tích & đồng bộ ${file.name}...`;
-      const kvPricePromise = uploadSharedFileToKV('price', buf, file.name);
+      overlayTitle.textContent = `Đang tải ${file.name} lên dữ liệu dùng chung...`;
+      uploadedMeta = await uploadSharedFileToKV('price', buf, file.name);
+      overlayTitle.textContent = `Đang phân tích Excel (${file.name})...`;
       const res = await parsePriceXlsxFile(buf);
       rows = res.rows;
       sheetName = res.sheetName;
-      overlayTitle.textContent = `Đang hoàn tất đồng bộ Cloudflare KV (${file.name})...`;
-      uploadedMeta = await kvPricePromise;
     } else {
       sharedBuffer = await file.arrayBuffer();
       const text = new TextDecoder('utf-8').decode(sharedBuffer);
