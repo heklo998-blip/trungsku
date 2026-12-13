@@ -3517,7 +3517,7 @@ function parseSharedStringsXml(xml) {
       text += xml.slice(tTagEnd + 1, tEnd);
       tPos = tEnd + 4;
     }
-    strings.push(decodeXmlEntities(text));
+    strings.push(text.includes('&') ? decodeXmlEntities(text) : text);
     pos = siEnd + 5;
   }
   return strings;
@@ -3615,7 +3615,7 @@ function parseWorksheetPairs(sheetXml, sharedStrings) {
               const idx = parseInt(rawV, 10);
               val = (idx >= 0 && idx < sharedStrings.length) ? sharedStrings[idx] : '';
             } else {
-              val = decodeXmlEntities(rawV);
+              val = rawV.includes('&') ? decodeXmlEntities(rawV) : rawV;
             }
           }
         }
