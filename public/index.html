@@ -3323,7 +3323,7 @@ async function buildIndexes(rawPairs) {
     if (uName && !SKU_BY_NAME.has(uName)) SKU_BY_NAME.set(uName, SKU_LIST[i]);
     if (uSku) SKU_CODE_SET.add(uSku);
     if (uName) SKU_NAME_SET.add(uName);
-    if (i > 0 && i % 5000 === 0) await yieldIndexBuild();
+    if (i > 0 && i % 25000 === 0) await yieldIndexBuild();
   }
   document.getElementById('dbCountText').textContent = `${SKU_LIST.length.toLocaleString('vi-VN')} SKU sẵn sàng`;
 }
@@ -3670,7 +3670,9 @@ function parseSkuAndProductWorksheetSinglePass(sheetXml, sharedStrings) {
   let nameCol = 'A', skuCol = 'B';
   let prodSkuCol = '', prodNameCol = '', prodLinkCol = '', prodGroupCol = '';
   let pairHeaderChecked = false;
-  let prodHeaderChecked = false;
+  let prodHeaderFound = false;
+  let headerScanDone = false;
+  let scannedNonEmptyRows = 0;
   const len = sheetXml.length;
 
   while (pos < len) {
@@ -3682,7 +3684,16 @@ function parseSkuAndProductWorksheetSinglePass(sheetXml, sharedStrings) {
     const rEnd = sheetXml.indexOf('</row>', rTagEnd);
     if (rEnd === -1) break;
 
-    const rowMap = {};
+    // Fast skip empty formatted rows
+    const nextV = sheetXml.indexOf('<v>', rTagEnd);
+    const nextT = (nextV === -1 || nextV > rEnd) ? sheetXml.indexOf('<t', rTagEnd) : nextV;
+    if (nextT === -1 || nextT > rEnd) {
+      pos = rEnd + 6;
+      continue;
+    }
+
+    let nVal = '', cVal = '', pSku = '', pName = '', pLink = '', pGroup = '';
+    const headerCells = headerScanDone ? null : {};
     let cPos = rTagEnd + 1;
     let colIdxFallback = 0;
 
@@ -3694,25 +3705,24 @@ function parseSkuAndProductWorksheetSinglePass(sheetXml, sharedStrings) {
       const cTagEnd = sheetXml.indexOf('>', cStart);
       if (cTagEnd === -1 || cTagEnd >= rEnd) break;
 
-      const openTag = sheetXml.slice(cStart, cTagEnd + 1);
       if (sheetXml[cTagEnd - 1] === '/') { colIdxFallback++; cPos = cTagEnd + 1; continue; }
       const cClose = sheetXml.indexOf('</c>', cTagEnd);
       if (cClose === -1 || cClose > rEnd) break;
 
       let colLetter = '';
-      const rIdx = openTag.indexOf(' r="');
-      if (rIdx !== -1) {
+      const rIdx = sheetXml.indexOf(' r="', cStart);
+      if (rIdx !== -1 && rIdx < cTagEnd) {
         let p = rIdx + 4;
-        while (p < openTag.length) {
-          const code = openTag.charCodeAt(p);
-          if (code >= 65 && code <= 90) { colLetter += openTag[p]; p++; }
+        while (p < cTagEnd) {
+          const code = sheetXml.charCodeAt(p);
+          if (code >= 65 && code <= 90) { colLetter += sheetXml[p]; p++; }
           else break;
         }
       }
       if (!colLetter) colLetter = String.fromCharCode(65 + colIdxFallback);
       colIdxFallback++;
 
-      if (pairHeaderChecked && prodHeaderChecked &&
+      if (headerScanDone &&
           colLetter !== nameCol && colLetter !== skuCol &&
           colLetter !== prodSkuCol && colLetter !== prodNameCol &&
           colLetter !== prodLinkCol && colLetter !== prodGroupCol) {
@@ -3720,23 +3730,22 @@ function parseSkuAndProductWorksheetSinglePass(sheetXml, sharedStrings) {
         continue;
       }
 
-      const tIdx = openTag.indexOf(' t="');
+      const tIdx = sheetXml.indexOf(' t="', cStart);
       let cellType = '';
-      if (tIdx !== -1) {
-        const tEnd = openTag.indexOf('"', tIdx + 4);
-        if (tEnd !== -1) cellType = openTag.slice(tIdx + 4, tEnd);
+      if (tIdx !== -1 && tIdx < cTagEnd) {
+        const tEnd = sheetXml.indexOf('"', tIdx + 4);
+        if (tEnd !== -1 && tEnd < cTagEnd) cellType = sheetXml.slice(tIdx + 4, tEnd);
       }
-      const inner = sheetXml.slice(cTagEnd + 1, cClose);
 
       let val = '';
       if (cellType === 'inlineStr') {
-        val = extractInlineStrText(inner);
+        val = extractInlineStrText(sheetXml.slice(cTagEnd + 1, cClose));
       } else {
-        const vStart = inner.indexOf('<v>');
-        if (vStart !== -1) {
-          const vEnd = inner.indexOf('</v>', vStart + 3);
-          if (vEnd !== -1) {
-            const rawV = inner.slice(vStart + 3, vEnd);
+        const vStart = sheetXml.indexOf('<v>', cTagEnd);
+        if (vStart !== -1 && vStart < cClose) {
+          const vEnd = sheetXml.indexOf('</v>', vStart + 3);
+          if (vEnd !== -1 && vEnd < cClose) {
+            const rawV = sheetXml.slice(vStart + 3, vEnd);
             if (cellType === 's') {
               const idx = parseInt(rawV, 10);
               val = (idx >= 0 && idx < sharedStrings.length) ? sharedStrings[idx] : '';
@@ -3746,60 +3755,94 @@ function parseSkuAndProductWorksheetSinglePass(sheetXml, sharedStrings) {
           }
         }
       }
-      if (val) rowMap[colLetter] = val;
+
+      if (!headerScanDone) {
+        if (val !== '') headerCells[colLetter] = val;
+      } else if (val !== '') {
+        if (colLetter === nameCol) nVal = val;
+        if (colLetter === skuCol) cVal = val;
+        if (prodHeaderFound) {
+          if (colLetter === prodSkuCol) pSku = val;
+          if (colLetter === prodNameCol) pName = val;
+          if (colLetter === prodLinkCol) pLink = val;
+          if (colLetter === prodGroupCol) pGroup = val;
+        }
+      }
       cPos = cClose + 4;
     }
 
-    const keys = Object.keys(rowMap);
-    let skipPairRow = false;
-    if (!pairHeaderChecked && keys.length > 0) {
-      pairHeaderChecked = true;
-      let foundNameCol = null, foundSkuCol = null;
-      for (const k of keys) {
-        const low = String(rowMap[k]).trim().toLowerCase();
-        if (!foundNameCol && (low.includes('tên hàng') || low.includes('ten hang') || low === 'tên sản phẩm' || low === 'name')) {
-          foundNameCol = k;
-        } else if (!foundSkuCol && (low.includes('mã hàng') || low.includes('ma hang') || low === 'sku' || low === 'mã sku')) {
-          foundSkuCol = k;
+    if (!headerScanDone) {
+      const keys = Object.keys(headerCells);
+      if (keys.length > 0) {
+        scannedNonEmptyRows++;
+        let skipThisRow = false;
+
+        if (!pairHeaderChecked) {
+          let foundNameCol = null, foundSkuCol = null;
+          for (const k of keys) {
+            const low = String(headerCells[k]).trim().toLowerCase();
+            if (!foundNameCol && (low.includes('tên hàng') || low.includes('ten hang') || low === 'tên sản phẩm' || low === 'name')) {
+              foundNameCol = k;
+            } else if (!foundSkuCol && (low.includes('mã hàng') || low.includes('ma hang') || low === 'sku' || low === 'mã sku')) {
+              foundSkuCol = k;
+            }
+          }
+          if (foundNameCol && foundSkuCol) {
+            nameCol = foundNameCol;
+            skuCol = foundSkuCol;
+            pairHeaderChecked = true;
+            skipThisRow = true;
+          } else if (String(headerCells[nameCol] || '').toLowerCase().includes('tên hàng')) {
+            pairHeaderChecked = true;
+            skipThisRow = true;
+          }
+        }
+
+        if (!prodHeaderFound) {
+          for (const k of keys) {
+            const h = pcNormHeader(headerCells[k]);
+            if (!prodSkuCol && (h === 'sku' || h.includes('ma hang') || h.includes('ma sku'))) prodSkuCol = k;
+            if (!prodNameCol && (h.includes('ten hang') || h.includes('ten san pham') || h === 'name')) prodNameCol = k;
+            if (!prodLinkCol && (h.includes('link') || h === 'url' || h.includes('duong dan'))) prodLinkCol = k;
+            if (!prodGroupCol && (h === 'nhom hang' || h.includes('nhom hang') || h === 'product group')) prodGroupCol = k;
+          }
+          if (prodSkuCol && (prodLinkCol || prodGroupCol)) {
+            prodHeaderFound = true;
+            skipThisRow = true;
+          } else {
+            prodSkuCol = ''; prodNameCol = ''; prodLinkCol = ''; prodGroupCol = '';
+          }
+        }
+
+        if (pairHeaderChecked || scannedNonEmptyRows >= 5) {
+          pairHeaderChecked = true;
+          headerScanDone = true;
+        }
+
+        if (skipThisRow) {
+          pos = rEnd + 6;
+          continue;
+        }
+        nVal = headerCells[nameCol] || '';
+        cVal = headerCells[skuCol] || '';
+        if (prodHeaderFound) {
+          pSku = headerCells[prodSkuCol] || '';
+          pName = headerCells[prodNameCol] || '';
+          pLink = prodLinkCol ? (headerCells[prodLinkCol] || '') : '';
+          pGroup = prodGroupCol ? (headerCells[prodGroupCol] || '') : '';
         }
       }
-      if (foundNameCol && foundSkuCol) {
-        nameCol = foundNameCol;
-        skuCol = foundSkuCol;
-        skipPairRow = true;
-      } else if (String(rowMap[nameCol] || '').toLowerCase().includes('tên hàng')) {
-        skipPairRow = true;
-      }
     }
 
-    let skipProdRow = false;
-    if (!prodHeaderChecked && keys.length > 0) {
-      for (const k of keys) {
-        const h = pcNormHeader(rowMap[k]);
-        if (!prodSkuCol && (h === 'sku' || h.includes('ma hang') || h.includes('ma sku'))) prodSkuCol = k;
-        if (!prodNameCol && (h.includes('ten hang') || h.includes('ten san pham') || h === 'name')) prodNameCol = k;
-        if (!prodLinkCol && (h.includes('link') || h === 'url' || h.includes('duong dan'))) prodLinkCol = k;
-        if (!prodGroupCol && (h === 'nhom hang' || h.includes('nhom hang') || h === 'product group')) prodGroupCol = k;
+    const trimName = nVal.trim();
+    const trimSku = cVal.trim();
+    if (trimName || trimSku) pairs.push([trimName, trimSku]);
+    if (prodHeaderFound) {
+      const tPSku = pSku.trim();
+      const tPName = pName.trim();
+      if (tPSku || tPName) {
+        productRows.push({ sku: tPSku, name: tPName, link: pLink.trim(), group: pGroup.trim() });
       }
-      if (prodSkuCol && (prodLinkCol || prodGroupCol)) {
-        prodHeaderChecked = true;
-        skipProdRow = true;
-      } else {
-        prodSkuCol = ''; prodNameCol = ''; prodLinkCol = ''; prodGroupCol = '';
-      }
-    }
-
-    if (!skipPairRow) {
-      const nVal = (rowMap[nameCol] || '').trim();
-      const cVal = (rowMap[skuCol] || '').trim();
-      if (nVal || cVal) pairs.push([nVal, cVal]);
-    }
-    if (prodHeaderChecked && !skipProdRow) {
-      const pSku = String(rowMap[prodSkuCol] || '').trim();
-      const pName = String(rowMap[prodNameCol] || '').trim();
-      const pLink = prodLinkCol ? String(rowMap[prodLinkCol] || '').trim() : '';
-      const pGroup = prodGroupCol ? String(rowMap[prodGroupCol] || '').trim() : '';
-      if (pSku || pName) productRows.push({ sku: pSku, name: pName, link: pLink, group: pGroup });
     }
     pos = rEnd + 6;
   }
@@ -3895,17 +3938,17 @@ async function handleDataFileUpload(e) {
       if (buf.byteLength < 4 || signature[0] !== 0x50 || signature[1] !== 0x4b) {
         throw new Error('File không đúng định dạng XLSX. Hãy chọn file .xlsx gốc, không phải .xls hoặc file đã đổi đuôi.');
       }
-      // Publish the original workbook first: every browser can now retrieve the same
-      // source file while this browser builds its local search indexes.
-      overlayTitle.textContent = `Đang tải ${file.name} lên dữ liệu dùng chung...`;
-      const uploadedMeta = await uploadSharedFileToKV('sku', buf, file.name);
-      overlayTitle.textContent = `Đang phân tích Excel (${file.name})...`;
+      overlayTitle.textContent = `Đang phân tích & đồng bộ ${file.name}...`;
+      const kvUploadPromise = uploadSharedFileToKV('sku', buf, file.name);
       const { pairs, productRows, sheetName } = await parseXlsxFile(buf);
       if (pairs.length > 0) {
         await buildIndexes(pairs);
+        overlayTitle.textContent = `Đang hoàn tất đồng bộ Cloudflare KV (${file.name})...`;
+        const uploadedMeta = await kvUploadPromise;
         await saveSharedSkuDataset(pairs, sharedBuffer, file.name, productRows, uploadedMeta);
         showToast(`Đã nạp ${pairs.length.toLocaleString('vi-VN')} mã SKU từ sheet "${sheetName}" (${file.name}) – dùng chung cho 4 tab`);
       } else {
+        await kvUploadPromise.catch(() => {});
         showToast('Không đọc được dữ liệu SKU từ file Excel này.');
       }
     } else {
@@ -6459,12 +6502,13 @@ async function handlePriceDbUpload(e) {
       if (buf.byteLength < 4 || signature[0] !== 0x50 || signature[1] !== 0x4b) {
         throw new Error('File không đúng định dạng XLSX. Hãy chọn file .xlsx gốc.');
       }
-      overlayTitle.textContent = `Đang tải ${file.name} lên dữ liệu dùng chung...`;
-      uploadedMeta = await uploadSharedFileToKV('price', buf, file.name);
-      overlayTitle.textContent = `Đang phân tích Excel (${file.name})...`;
+      overlayTitle.textContent = `Đang phân tích & đồng bộ ${file.name}...`;
+      const kvPricePromise = uploadSharedFileToKV('price', buf, file.name);
       const res = await parsePriceXlsxFile(buf);
       rows = res.rows;
       sheetName = res.sheetName;
+      overlayTitle.textContent = `Đang hoàn tất đồng bộ Cloudflare KV (${file.name})...`;
+      uploadedMeta = await kvPricePromise;
     } else {
       sharedBuffer = await file.arrayBuffer();
       const text = new TextDecoder('utf-8').decode(sharedBuffer);
