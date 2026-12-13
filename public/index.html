@@ -3755,8 +3755,10 @@ async function handleDataFileUpload(e) {
 
       const buf = await file.arrayBuffer();
       sharedBuffer = buf;
-      if (buf.byteLength < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
-        throw new Error('File không đúng định dạng XLSX.');
+      // ArrayBuffer không thể truy cập byte bằng buf[0]; đọc chữ ký ZIP qua Uint8Array.
+      const signature = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+      if (buf.byteLength < 4 || signature[0] !== 0x50 || signature[1] !== 0x4b) {
+        throw new Error('File không đúng định dạng XLSX. Hãy chọn file .xlsx gốc, không phải .xls hoặc file đã đổi đuôi.');
       }
       // Publish the original workbook first: every browser can now retrieve the same
       // source file while this browser builds its local search indexes.
