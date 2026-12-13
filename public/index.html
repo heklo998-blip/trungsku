@@ -4091,9 +4091,27 @@ function openSkuMasterCache() {
 }
 async function saveSkuMasterCache(data) {
   const db = await openSkuMasterCache();
+  const { skuBuffer, giaBuffer, pairs, productRows, priceRows, ...metaOnly } = data || {};
   await new Promise((resolve, reject) => {
     const tx = db.transaction(SKU_MASTER_CACHE_STORE, 'readwrite');
-    tx.objectStore(SKU_MASTER_CACHE_STORE).put(data, 'current');
+    const store = tx.objectStore(SKU_MASTER_CACHE_STORE);
+    store.put(metaOnly, 'meta');
+    if (pairs !== undefined) store.put(pairs, 'pairs');
+    if (productRows !== undefined) store.put(productRows, 'productRows');
+    if (priceRows !== undefined) store.put(priceRows, 'priceRows');
+    if (skuBuffer !== undefined) store.put(skuBuffer, 'skuBuffer');
+    if (giaBuffer !== undefined) store.put(giaBuffer, 'giaBuffer');
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function saveSkuCachePart(partKey, partValue, metaPatch) {
+  const db = await openSkuMasterCache();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(SKU_MASTER_CACHE_STORE, 'readwrite');
+    const store = tx.objectStore(SKU_MASTER_CACHE_STORE);
+    store.put(partValue, partKey);
+    if (metaPatch) store.put(metaPatch, 'meta');
     tx.oncomplete = resolve;
     tx.onerror = () => reject(tx.error);
   });
@@ -4101,13 +4119,29 @@ async function saveSkuMasterCache(data) {
 async function readSkuMasterCache() {
   try {
     const db = await openSkuMasterCache();
-    const value = await new Promise(resolve => {
+    const keys = ['current', 'meta', 'pairs', 'productRows', 'priceRows', 'skuBuffer', 'giaBuffer'];
+    const res = await new Promise(resolve => {
       const tx = db.transaction(SKU_MASTER_CACHE_STORE, 'readonly');
-      const req = tx.objectStore(SKU_MASTER_CACHE_STORE).get('current');
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => resolve(null);
+      const store = tx.objectStore(SKU_MASTER_CACHE_STORE);
+      const out = {};
+      let pending = keys.length;
+      for (const k of keys) {
+        const req = store.get(k);
+        req.onsuccess = () => { out[k] = req.result; if (--pending === 0) resolve(out); };
+        req.onerror = () => { if (--pending === 0) resolve(out); };
+      }
     });
-    return value;
+    if (res.meta || res.pairs || res.priceRows || res.skuBuffer || res.giaBuffer) {
+      return {
+        ...(res.meta || {}),
+        ...(res.pairs !== undefined ? { pairs: res.pairs } : {}),
+        ...(res.productRows !== undefined ? { productRows: res.productRows } : {}),
+        ...(res.priceRows !== undefined ? { priceRows: res.priceRows } : {}),
+        ...(res.skuBuffer !== undefined ? { skuBuffer: res.skuBuffer } : {}),
+        ...(res.giaBuffer !== undefined ? { giaBuffer: res.giaBuffer } : {})
+      };
+    }
+    return res.current || null;
   } catch (e) { return null; }
 }
 function publishSharedFilesToTab4(cache) {
@@ -4127,16 +4161,22 @@ function publishSharedFilesToTab4(cache) {
 
 async function saveSharedSkuDataset(pairs, buffer, fileName, productRows = [], uploadedMeta = null) {
   const previous = window.__skuMasterUnifiedCache || await readSkuMasterCache() || {};
+  const skuImportedAt = uploadedMeta?.updatedAt || Date.now();
+  const cloudUpdatedAt = Math.max(skuImportedAt || 0, previous.priceImportedAt || 0) || null;
+  const metaPatch = {
+    skuFileName: fileName,
+    giaFileName: previous.giaFileName || null,
+    skuImportedAt,
+    priceImportedAt: previous.priceImportedAt || null,
+    cloudUpdatedAt
+  };
   const next = {
     ...previous,
+    ...metaPatch,
     pairs,
     productRows: productRows || [],
-    skuFileName: fileName,
-    skuBuffer: buffer || null,
-    skuImportedAt: uploadedMeta?.updatedAt || Date.now()
+    skuBuffer: buffer || null
   };
-  next.cloudUpdatedAt = Math.max(next.skuImportedAt || 0, next.priceImportedAt || 0) || null;
-  await saveSkuMasterCache(next);
   window.__skuMasterUnifiedCache = next;
   PC_ROWS_CACHE = null;
   if (document.getElementById('tab4')?.classList.contains('active')) {
@@ -4144,6 +4184,7 @@ async function saveSharedSkuDataset(pairs, buffer, fileName, productRows = [], u
   } else {
     window.__tab4PendingCache = next;
   }
+  await saveSkuMasterCache({ ...metaPatch, pairs, productRows: productRows || [], skuBuffer: buffer || null });
   showToast('Đã lưu dữ liệu SKU lên Cloudflare dùng chung.');
 }
 async function saveSharedPriceDataset(rows, buffer, fileName, uploadedMeta = null) {
@@ -4152,15 +4193,21 @@ async function saveSharedPriceDataset(rows, buffer, fileName, uploadedMeta = nul
   if (!finalMeta && buffer) {
     finalMeta = await uploadSharedFileToKV('price', buffer, fileName);
   }
+  const priceImportedAt = finalMeta?.updatedAt || Date.now();
+  const cloudUpdatedAt = Math.max(previous.skuImportedAt || 0, priceImportedAt || 0) || null;
+  const metaPatch = {
+    skuFileName: previous.skuFileName || null,
+    giaFileName: fileName,
+    skuImportedAt: previous.skuImportedAt || null,
+    priceImportedAt,
+    cloudUpdatedAt
+  };
   const next = {
     ...previous,
+    ...metaPatch,
     priceRows: rows,
-    giaFileName: fileName,
-    giaBuffer: buffer || null,
-    priceImportedAt: finalMeta?.updatedAt || Date.now()
+    giaBuffer: buffer || null
   };
-  next.cloudUpdatedAt = Math.max(next.skuImportedAt || 0, next.priceImportedAt || 0) || null;
-  await saveSkuMasterCache(next);
   window.__skuMasterUnifiedCache = next;
   PC_ROWS_CACHE = null;
   if (document.getElementById('tab4')?.classList.contains('active')) {
@@ -4168,6 +4215,8 @@ async function saveSharedPriceDataset(rows, buffer, fileName, uploadedMeta = nul
   } else {
     window.__tab4PendingCache = next;
   }
+  // Only persist price data & buffer (~3MB), never rewrite the 23MB SKU buffer!
+  await saveSkuMasterCache({ ...metaPatch, priceRows: rows, giaBuffer: buffer || null });
 }
 
 // ===================== TAB 5: PRODUCT PRICE & LINK CONTROL =====================
@@ -4265,14 +4314,19 @@ function parseProductWorksheetRows(sheetXml, sharedStrings) {
   return out;
 }
 const PC_GROUPS = ['APPLE CŨ','APPLE WATCH CŨ','ASUS CŨ','BH CŨ','HONOR CŨ','HUAWEI CŨ','IPAD CŨ','IPHONE CŨ','KHÁC CŨ','LAPTOP CŨ','MACBOOK CŨ','MÁY ẢNH CŨ','NOKIA CŨ','OPPO CŨ','PHỤ KIỆN ÂM THANH CŨ','REALME CŨ','SAMSUNG CŨ','SONY CŨ','VIVO CŨ','VSMART CŨ','XIAOMI CŨ'];
+const PC_GROUP_NORM_MAP = new Map(PC_GROUPS.map(g => [
+  g.toLocaleUpperCase('vi').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/Đ/g,'D').replace(/\s+/g,' '),
+  g
+]));
+const PC_GROUP_RAW_CACHE = new Map();
 function pcNormalizeGroup(v) {
-  const raw=String(v||'').trim().toLocaleUpperCase('vi');
-  const normalized=raw.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/Đ/g,'D').replace(/\s+/g,' ');
-  for(const g of PC_GROUPS){
-    const target=g.toLocaleUpperCase('vi').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/Đ/g,'D').replace(/\s+/g,' ');
-    if(normalized===target)return g;
-  }
-  return raw || 'KHÁC CŨ';
+  const raw = String(v || '').trim().toLocaleUpperCase('vi');
+  if (!raw) return 'KHÁC CŨ';
+  if (PC_GROUP_RAW_CACHE.has(raw)) return PC_GROUP_RAW_CACHE.get(raw);
+  const normalized = raw.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/Đ/g,'D').replace(/\s+/g,' ');
+  const out = PC_GROUP_NORM_MAP.get(normalized) || raw;
+  PC_GROUP_RAW_CACHE.set(raw, out);
+  return out;
 }
 function pcSelectedGroups(){
   const checks=Array.from(document.querySelectorAll('.pc-group-check'));
@@ -6149,7 +6203,7 @@ async function buildPriceDbIndexes(rows) {
       if (price > 0 && (prev.price === 0 || stock >= prev.stock)) prev.price = price;
       if (stock > prev.stock) prev.stock = stock;
     }
-    if (i > 0 && i % 5000 === 0) await yieldIndexBuild();
+    if (i > 0 && i % 25000 === 0) await yieldIndexBuild();
   }
 
   let indexedCount = 0;
@@ -6162,7 +6216,7 @@ async function buildPriceDbIndexes(rows) {
         PRICE_BY_NAME.set(item.uName, item);
       }
     }
-    if (++indexedCount % 5000 === 0) await yieldIndexBuild();
+    if (++indexedCount % 25000 === 0) await yieldIndexBuild();
   }
 
   const badge = document.getElementById('t3DbBadge');
@@ -6178,6 +6232,7 @@ function parsePriceWorksheetRows(sheetXml, sharedStrings) {
 
   let nameCol = 'A', priceCol = 'C', stockCol = 'E', skuCol = 'P';
   let headerChecked = false;
+  let scannedNonEmptyRows = 0;
   const len = sheetXml.length;
 
   while (pos < len) {
@@ -6189,7 +6244,16 @@ function parsePriceWorksheetRows(sheetXml, sharedStrings) {
     const rEnd = sheetXml.indexOf('</row>', rTagEnd);
     if (rEnd === -1) break;
 
-    const rowMap = {};
+    // Fast skip: if row has neither <v> nor <t (empty formatted rows down to 1,048,576), skip immediately!
+    const nextV = sheetXml.indexOf('<v>', rTagEnd);
+    const nextT = (nextV === -1 || nextV > rEnd) ? sheetXml.indexOf('<t', rTagEnd) : nextV;
+    if (nextT === -1 || nextT > rEnd) {
+      pos = rEnd + 6;
+      continue;
+    }
+
+    let nVal = '', cVal = '', pVal = '', sVal = '';
+    const headerCells = headerChecked ? null : {};
     let cPos = rTagEnd + 1;
     let colIdxFallback = 0;
 
@@ -6201,18 +6265,17 @@ function parsePriceWorksheetRows(sheetXml, sharedStrings) {
       const cTagEnd = sheetXml.indexOf('>', cStart);
       if (cTagEnd === -1 || cTagEnd >= rEnd) break;
 
-      const openTag = sheetXml.slice(cStart, cTagEnd + 1);
       if (sheetXml[cTagEnd - 1] === '/') { colIdxFallback++; cPos = cTagEnd + 1; continue; }
       const cClose = sheetXml.indexOf('</c>', cTagEnd);
       if (cClose === -1 || cClose > rEnd) break;
 
       let colLetter = '';
-      const rIdx = openTag.indexOf(' r="');
-      if (rIdx !== -1) {
+      const rIdx = sheetXml.indexOf(' r="', cStart);
+      if (rIdx !== -1 && rIdx < cTagEnd) {
         let p = rIdx + 4;
-        while (p < openTag.length) {
-          const code = openTag.charCodeAt(p);
-          if (code >= 65 && code <= 90) { colLetter += openTag[p]; p++; }
+        while (p < cTagEnd) {
+          const code = sheetXml.charCodeAt(p);
+          if (code >= 65 && code <= 90) { colLetter += sheetXml[p]; p++; }
           else break;
         }
       }
@@ -6224,23 +6287,22 @@ function parsePriceWorksheetRows(sheetXml, sharedStrings) {
         continue;
       }
 
-      const tIdx = openTag.indexOf(' t="');
+      const tIdx = sheetXml.indexOf(' t="', cStart);
       let cellType = '';
-      if (tIdx !== -1) {
-        const tEnd = openTag.indexOf('"', tIdx + 4);
-        if (tEnd !== -1) cellType = openTag.slice(tIdx + 4, tEnd);
+      if (tIdx !== -1 && tIdx < cTagEnd) {
+        const tEnd = sheetXml.indexOf('"', tIdx + 4);
+        if (tEnd !== -1 && tEnd < cTagEnd) cellType = sheetXml.slice(tIdx + 4, tEnd);
       }
-      const inner = sheetXml.slice(cTagEnd + 1, cClose);
 
       let val = '';
       if (cellType === 'inlineStr') {
-        val = extractInlineStrText(inner);
+        val = extractInlineStrText(sheetXml.slice(cTagEnd + 1, cClose));
       } else {
-        const vStart = inner.indexOf('<v>');
-        if (vStart !== -1) {
-          const vEnd = inner.indexOf('</v>', vStart + 3);
-          if (vEnd !== -1) {
-            const rawV = inner.slice(vStart + 3, vEnd);
+        const vStart = sheetXml.indexOf('<v>', cTagEnd);
+        if (vStart !== -1 && vStart < cClose) {
+          const vEnd = sheetXml.indexOf('</v>', vStart + 3);
+          if (vEnd !== -1 && vEnd < cClose) {
+            const rawV = sheetXml.slice(vStart + 3, vEnd);
             if (cellType === 's') {
               const idx = parseInt(rawV, 10);
               val = (idx >= 0 && idx < sharedStrings.length) ? sharedStrings[idx] : '';
@@ -6250,23 +6312,32 @@ function parsePriceWorksheetRows(sheetXml, sharedStrings) {
           }
         }
       }
-      if (val !== '') rowMap[colLetter] = val;
+
+      if (!headerChecked) {
+        if (val !== '') headerCells[colLetter] = val;
+      } else if (val !== '') {
+        if (colLetter === nameCol) nVal = val;
+        else if (colLetter === skuCol) cVal = val;
+        else if (colLetter === priceCol) pVal = val;
+        else if (colLetter === stockCol) sVal = val;
+      }
       cPos = cClose + 4;
     }
 
     if (!headerChecked) {
-      const keys = Object.keys(rowMap);
+      const keys = Object.keys(headerCells);
       if (keys.length > 0) {
-        headerChecked = true;
+        scannedNonEmptyRows++;
         let fName = null, fPrice = null, fStock = null, fSku = null;
         for (const k of keys) {
-          const low = String(rowMap[k]).trim().toLowerCase();
+          const low = String(headerCells[k]).trim().toLowerCase();
           if (!fName && (low.includes('tên hàng') || low.includes('ten hang') || low === 'tên sản phẩm' || low === 'tên sp')) fName = k;
           else if (!fSku && (low.includes('mã hàng') || low.includes('ma hang') || low === 'sku' || low === 'mã sku')) fSku = k;
           else if (!fPrice && (low === 'giá bán' || low === 'gia ban' || low === 'giá' || low.includes('giá bán'))) fPrice = k;
           else if (!fStock && (low.includes('sl tồn') || low.includes('tồn') || low === 'stock' || low === 'số lượng')) fStock = k;
         }
         if (fName || fSku || fPrice) {
+          headerChecked = true;
           if (fName) nameCol = fName;
           if (fSku) skuCol = fSku;
           if (fPrice) priceCol = fPrice;
@@ -6274,17 +6345,29 @@ function parsePriceWorksheetRows(sheetXml, sharedStrings) {
           pos = rEnd + 6;
           continue;
         }
+        // Skip preamble/group banner row (like 'Cơ bản / Thương mại / Hàng hóa') and check up to 5 rows for header
+        if (scannedNonEmptyRows < 5) {
+          pos = rEnd + 6;
+          continue;
+        }
+        headerChecked = true;
+        nVal = headerCells[nameCol] || '';
+        cVal = headerCells[skuCol] || '';
+        pVal = headerCells[priceCol] || '';
+        sVal = headerCells[stockCol] || '';
       }
     }
 
-    const nVal = (rowMap[nameCol] || '').trim();
-    const cVal = (rowMap[skuCol] || '').trim();
-    if (nVal || cVal) {
+    const trimName = nVal.trim();
+    const trimSku = cVal.trim();
+    if (trimName || trimSku) {
+      const numP = Number(pVal);
+      const numS = Number(sVal);
       rows.push({
-        name: nVal,
-        sku: cVal,
-        price: Math.round(Number(rowMap[priceCol]) || parsePriceNumber(rowMap[priceCol])),
-        stock: Math.round(Number(rowMap[stockCol]) || parsePriceNumber(rowMap[stockCol]))
+        name: trimName,
+        sku: trimSku,
+        price: Math.round(!isNaN(numP) && pVal !== '' ? numP : parsePriceNumber(pVal)),
+        stock: Math.round(!isNaN(numS) && sVal !== '' ? numS : parsePriceNumber(sVal))
       });
     }
     pos = rEnd + 6;
@@ -6419,8 +6502,6 @@ async function handlePriceDbUpload(e) {
       await saveSharedPriceDataset(rows, sharedBuffer, file.name, uploadedMeta);
       if (document.getElementById('tab5')?.classList.contains('active')) {
         renderProductControl();
-      } else {
-        setTimeout(renderProductControl, 50);
       }
       showToast(`Đã cập nhật ${PRICE_LIST.length.toLocaleString('en-US')} mã từ "${sheetName}" – dùng chung cho 4 tab!`);
       if (document.getElementById('t3SearchInput').value.trim()) {
