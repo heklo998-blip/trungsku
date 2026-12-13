@@ -3670,99 +3670,6 @@ function parseWorksheetPairs(sheetXml, sharedStrings) {
   return pairs;
 }
 
-// Fast path: read each worksheet row/cell once for both SKU indexing and tab-5 product data.
-function parseWorksheetDataOnce(sheetXml, sharedStrings) {
-  const pairs = [], productRows = [];
-  let pos = sheetXml.indexOf('<sheetData');
-  if (pos < 0) return { pairs, productRows };
-  const len = sheetXml.length;
-  let pairHeaderChecked = false, nameCol = 'A', skuCol = 'B';
-  let productHeaderFound = false, pSku = '', pName = '', pLink = '', pGroup = '';
-  while (pos < len) {
-    const rs = sheetXml.indexOf('<row', pos);
-    if (rs < 0) break;
-    const reTag = sheetXml.indexOf('>', rs);
-    if (reTag < 0) break;
-    if (sheetXml[reTag - 1] === '/') { pos = reTag + 1; continue; }
-    const re = sheetXml.indexOf('</row>', reTag);
-    if (re < 0) break;
-    const row = Object.create(null);
-    let cp = reTag + 1, fallback = 0;
-    while (cp < re) {
-      const cs = sheetXml.indexOf('<c', cp);
-      if (cs < 0 || cs >= re) break;
-      const next = sheetXml[cs + 2];
-      if (next !== ' ' && next !== '>') { cp = cs + 2; continue; }
-      const ceTag = sheetXml.indexOf('>', cs);
-      if (ceTag < 0 || ceTag >= re) break;
-      const open = sheetXml.slice(cs, ceTag + 1);
-      const ref = (open.match(/\br="([A-Z]+)\d+"/) || [])[1] || String.fromCharCode(65 + fallback);
-      fallback++;
-      if (open[open.length - 2] === '/') { cp = ceTag + 1; continue; }
-      const ce = sheetXml.indexOf('</c>', ceTag);
-      if (ce < 0 || ce > re) break;
-      const type = (open.match(/\bt="([^"]+)"/) || [])[1] || '';
-      const inner = sheetXml.slice(ceTag + 1, ce);
-      let value = '';
-      if (type === 'inlineStr') value = extractInlineStrText(inner);
-      else {
-        const vs = inner.indexOf('<v>');
-        if (vs >= 0) {
-          const ve = inner.indexOf('</v>', vs + 3);
-          if (ve >= 0) {
-            const raw = inner.slice(vs + 3, ve);
-            if (type === 's') { const ix = parseInt(raw, 10); value = ix >= 0 && ix < sharedStrings.length ? sharedStrings[ix] : ''; }
-            else value = decodeXmlEntities(raw);
-          }
-        }
-      }
-      if (value !== '') row[ref] = value;
-      cp = ce + 4;
-    }
-    const keys = Object.keys(row);
-    if (keys.length) {
-      if (!pairHeaderChecked) {
-        pairHeaderChecked = true;
-        let fn = '', fs = '';
-        for (const k of keys) {
-          const v = String(row[k]).trim().toLowerCase();
-          if (!fn && (v.includes('tên hàng') || v.includes('ten hang') || v === 'tên sản phẩm' || v === 'name')) fn = k;
-          else if (!fs && (v.includes('mã hàng') || v.includes('ma hang') || v === 'sku' || v === 'mã sku')) fs = k;
-        }
-        if (fn && fs) { nameCol = fn; skuCol = fs; }
-        else if (String(row[nameCol] || '').toLowerCase().includes('tên hàng')) {
-          // Preserve the original parser's header-row skip.
-        } else {
-          const n = String(row[nameCol] || '').trim(), c = String(row[skuCol] || '').trim();
-          if (n || c) pairs.push([n, c]);
-        }
-      } else {
-        const n = String(row[nameCol] || '').trim(), c = String(row[skuCol] || '').trim();
-        if (n || c) pairs.push([n, c]);
-      }
-
-      if (!productHeaderFound) {
-        let hs = '', hn = '', hl = '', hg = '';
-        for (const k of keys) {
-          const h = pcNormHeader(row[k]);
-          if (!hs && (h === 'sku' || h.includes('ma hang') || h.includes('ma sku'))) hs = k;
-          if (!hn && (h.includes('ten hang') || h.includes('ten san pham') || h === 'name')) hn = k;
-          if (!hl && (h.includes('link') || h === 'url' || h.includes('duong dan'))) hl = k;
-          if (!hg && (h === 'nhom hang' || h.includes('nhom hang') || h === 'product group')) hg = k;
-        }
-        if (hs && (hl || hg)) { productHeaderFound = true; pSku = hs; pName = hn; pLink = hl; pGroup = hg; }
-      } else {
-        const sku = String(row[pSku] || '').trim(), name = String(row[pName] || '').trim();
-        const link = pLink ? String(row[pLink] || '').trim() : '';
-        const group = pGroup ? String(row[pGroup] || '').trim() : '';
-        if (sku || name) productRows.push({ sku, name, link, group });
-      }
-    }
-    pos = re + 6;
-  }
-  return { pairs, productRows };
-}
-
 async function parseXlsxFile(arrayBuffer) {
   const zip = parseZipCentralDirectory(arrayBuffer);
   const wbXml = await zip.readEntryText('xl/workbook.xml');
@@ -3826,8 +3733,8 @@ async function parseXlsxFile(arrayBuffer) {
   const sheetXml = await zip.readEntryText(chosenSheet.path);
   if (!sheetXml) throw new Error('Không tìm thấy dữ liệu sheet trong file Excel.');
 
-  // Parse the large worksheet once instead of scanning/decompressing its XML twice.
-  const { pairs, productRows } = parseWorksheetDataOnce(sheetXml, sharedStrings);
+  const pairs = parseWorksheetPairs(sheetXml, sharedStrings);
+  const productRows = parseProductWorksheetRows(sheetXml, sharedStrings);
   return { pairs, productRows, sheetName: chosenSheet.name };
 }
 
@@ -3841,17 +3748,25 @@ async function handleDataFileUpload(e) {
 
   try {
     if (ext === 'xlsx') {
-      overlayTitle.textContent = `Đang đọc file Excel (${file.name})...`;
+      overlayTitle.textContent = `Đang chuẩn bị file Excel (${file.name})...`;
       overlay.style.display = 'flex';
-      // Yield a tick so overlay renders immediately
+      // Yield so the loading overlay is painted before file work begins.
       await new Promise(r => setTimeout(r, 30));
 
       const buf = await file.arrayBuffer();
       sharedBuffer = buf;
+      if (buf.byteLength < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+        throw new Error('File không đúng định dạng XLSX.');
+      }
+      // Publish the original workbook first: every browser can now retrieve the same
+      // source file while this browser builds its local search indexes.
+      overlayTitle.textContent = `Đang tải ${file.name} lên dữ liệu dùng chung...`;
+      const uploadedMeta = await uploadSharedFileToKV('sku', buf, file.name);
+      overlayTitle.textContent = `Đang phân tích Excel (${file.name})...`;
       const { pairs, productRows, sheetName } = await parseXlsxFile(buf);
       if (pairs.length > 0) {
         await buildIndexes(pairs);
-        await saveSharedSkuDataset(pairs, sharedBuffer, file.name, productRows);
+        await saveSharedSkuDataset(pairs, sharedBuffer, file.name, productRows, uploadedMeta);
         showToast(`Đã nạp ${pairs.length.toLocaleString('vi-VN')} mã SKU từ sheet "${sheetName}" (${file.name}) – dùng chung cho 4 tab`);
       } else {
         showToast('Không đọc được dữ liệu SKU từ file Excel này.');
@@ -4073,33 +3988,24 @@ function publishSharedFilesToTab4(cache) {
   } catch (err) { console.warn('Không đồng bộ được dữ liệu sang Tab 4:', err); }
 }
 
-async function saveSharedSkuDataset(pairs, buffer, fileName, productRows = []) {
+async function saveSharedSkuDataset(pairs, buffer, fileName, productRows = [], uploadedMeta = null) {
   const previous = await readSkuMasterCache() || {};
   const next = {
     ...previous,
     pairs,
     productRows: productRows || [],
     skuFileName: fileName,
-    skuBuffer: buffer ? buffer.slice(0) : null,
-    skuImportedAt: Date.now()
+    skuBuffer: buffer || null,
+    skuImportedAt: uploadedMeta?.updatedAt || Date.now()
   };
+  // One IndexedDB write only. The raw file has already been published to KV
+  // before the expensive local parsing/indexing stage.
   await saveSkuMasterCache(next);
   window.__skuMasterUnifiedCache = next;
   PC_ROWS_CACHE = null;
   publishSharedFilesToTab4(next);
-  try {
-    if (!buffer) throw new Error('Không có dữ liệu file gốc để đồng bộ. Vui lòng nạp lại file.');
-    const uploadedMeta = await uploadSharedFileToKV('sku', buffer, fileName);
-    if (uploadedMeta?.updatedAt) next.skuImportedAt = uploadedMeta.updatedAt;
-    next.cloudUpdatedAt = Math.max(next.skuImportedAt || 0, next.priceImportedAt || 0) || null;
-    await saveSkuMasterCache(next);
-    window.__skuMasterUnifiedCache = next;
-    showToast('Đã lưu dữ liệu SKU lên Cloudflare dùng chung.');
-  } catch (cloudErr) {
-    console.error(cloudErr);
-    showToast('Đã lưu trên máy này nhưng chưa đồng bộ cloud: ' + cloudErr.message);
-    throw cloudErr;
-  }
+  next.cloudUpdatedAt = Math.max(next.skuImportedAt || 0, next.priceImportedAt || 0) || null;
+  showToast('Đã lưu dữ liệu SKU lên Cloudflare dùng chung.');
 }
 async function saveSharedPriceDataset(rows, buffer, fileName) {
   const previous = await readSkuMasterCache() || {};
