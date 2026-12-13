@@ -1,21 +1,24 @@
-# SKU Master Web — Cloudflare Pages + Supabase
+# SKU Master Web — Cloudflare Pages + KV
 
-## Cấu trúc chuẩn
-- `public/index.html`: website chính. File này có tích hợp đọc/ghi dữ liệu dùng chung với Supabase.
-- `functions/`: giữ lại các API Cloudflare KV cũ để không làm mất cấu hình triển khai đang có. Phiên bản giao diện hiện tại sử dụng Supabase làm nguồn dữ liệu dùng chung.
+## Cấu trúc triển khai
+- `public/index.html`: giao diện website.
+- `functions/api/meta.js`: API đọc metadata từ Cloudflare KV.
+- `functions/api/file/[type].js`: API đọc/ghi file SKU và Giá Vật Tư.
 
 ## Cấu hình Cloudflare Pages
-- Production branch: `main`
-- Root directory: để trống (repository root)
-- Build command: để trống
-- Build output directory: `public`
-- Giữ nguyên project hiện tại và các thiết lập hiện có; không tạo project mới.
+- Root directory: để trống (repository root).
+- Build command: để trống.
+- Build output directory: `public`.
+- Trong Settings → Bindings, tạo KV namespace binding:
+  - Variable name: `SKU_KV`
+  - KV namespace: namespace KV của project.
+- Sau khi thêm binding, tạo deployment mới.
 
-## Supabase
-Website dùng Project URL và Publishable key đã cấu hình trong `public/index.html`, bảng `public.shared_app_data`.
-Bảng cần có quyền RLS SELECT, INSERT, UPDATE cho role `anon` như đã thiết lập trong project.
+## API
+- `GET /api/meta`
+- `GET /api/file/sku`
+- `PUT /api/file/sku`
+- `GET /api/file/price`
+- `PUT /api/file/price`
 
-## Lưu ý
-- Không đặt file HTML ở cả root và `public/`; chỉ dùng `public/index.html` để tránh nhầm lẫn nguồn triển khai.
-- Không xóa project Supabase hoặc dữ liệu hiện có.
-- Không đưa Secret/service_role key vào HTML.
+Các file được lưu trong KV với key `file_sku`, `file_price` và metadata ở key `meta`.
