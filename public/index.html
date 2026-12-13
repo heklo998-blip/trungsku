@@ -4126,7 +4126,7 @@ function publishSharedFilesToTab4(cache) {
 }
 
 async function saveSharedSkuDataset(pairs, buffer, fileName, productRows = [], uploadedMeta = null) {
-  const previous = await readSkuMasterCache() || {};
+  const previous = window.__skuMasterUnifiedCache || await readSkuMasterCache() || {};
   const next = {
     ...previous,
     pairs,
@@ -4135,40 +4135,38 @@ async function saveSharedSkuDataset(pairs, buffer, fileName, productRows = [], u
     skuBuffer: buffer || null,
     skuImportedAt: uploadedMeta?.updatedAt || Date.now()
   };
-  // One IndexedDB write only. The raw file has already been published to KV
-  // before the expensive local parsing/indexing stage.
+  next.cloudUpdatedAt = Math.max(next.skuImportedAt || 0, next.priceImportedAt || 0) || null;
   await saveSkuMasterCache(next);
   window.__skuMasterUnifiedCache = next;
   PC_ROWS_CACHE = null;
-  publishSharedFilesToTab4(next);
-  next.cloudUpdatedAt = Math.max(next.skuImportedAt || 0, next.priceImportedAt || 0) || null;
+  if (document.getElementById('tab4')?.classList.contains('active')) {
+    publishSharedFilesToTab4(next);
+  } else {
+    window.__tab4PendingCache = next;
+  }
   showToast('Đã lưu dữ liệu SKU lên Cloudflare dùng chung.');
 }
-async function saveSharedPriceDataset(rows, buffer, fileName) {
-  const previous = await readSkuMasterCache() || {};
+async function saveSharedPriceDataset(rows, buffer, fileName, uploadedMeta = null) {
+  const previous = window.__skuMasterUnifiedCache || await readSkuMasterCache() || {};
+  let finalMeta = uploadedMeta;
+  if (!finalMeta && buffer) {
+    finalMeta = await uploadSharedFileToKV('price', buffer, fileName);
+  }
   const next = {
     ...previous,
     priceRows: rows,
     giaFileName: fileName,
-    giaBuffer: buffer ? buffer.slice(0) : null,
-    priceImportedAt: Date.now()
+    giaBuffer: buffer || null,
+    priceImportedAt: finalMeta?.updatedAt || Date.now()
   };
+  next.cloudUpdatedAt = Math.max(next.skuImportedAt || 0, next.priceImportedAt || 0) || null;
   await saveSkuMasterCache(next);
   window.__skuMasterUnifiedCache = next;
   PC_ROWS_CACHE = null;
-  publishSharedFilesToTab4(next);
-  try {
-    if (!buffer) throw new Error('Không có dữ liệu file gốc để đồng bộ. Vui lòng nạp lại file.');
-    const uploadedMeta = await uploadSharedFileToKV('price', buffer, fileName);
-    if (uploadedMeta?.updatedAt) next.priceImportedAt = uploadedMeta.updatedAt;
-    next.cloudUpdatedAt = Math.max(next.skuImportedAt || 0, next.priceImportedAt || 0) || null;
-    await saveSkuMasterCache(next);
-    window.__skuMasterUnifiedCache = next;
-    showToast('Đã lưu dữ liệu Giá vật tư lên Cloudflare dùng chung.');
-  } catch (cloudErr) {
-    console.error(cloudErr);
-    showToast('Đã lưu trên máy này nhưng chưa đồng bộ cloud: ' + cloudErr.message);
-    throw cloudErr;
+  if (document.getElementById('tab4')?.classList.contains('active')) {
+    publishSharedFilesToTab4(next);
+  } else {
+    window.__tab4PendingCache = next;
   }
 }
 
@@ -4482,6 +4480,11 @@ function switchMainTab(tabId) {
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.main-tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById(tabId).classList.add('active');
+  if (tabId === 'tab4' && window.__tab4PendingCache) {
+    const pending = window.__tab4PendingCache;
+    window.__tab4PendingCache = null;
+    publishSharedFilesToTab4(pending);
+  }
   if (tabId === 'tab5') renderProductControl();
   const map = { tab1: 'btnTab1', tab2: 'btnTab2', tab3: 'btnTab3', tab4: 'btnTab4', tab5: 'btnTab5' };
   if (map[tabId]) document.getElementById(map[tabId]).classList.add('active');
@@ -6203,8 +6206,17 @@ function parsePriceWorksheetRows(sheetXml, sharedStrings) {
       const cClose = sheetXml.indexOf('</c>', cTagEnd);
       if (cClose === -1 || cClose > rEnd) break;
 
-      const rMatch = openTag.match(/\br="([A-Z]+)\d+"/);
-      const colLetter = rMatch ? rMatch[1] : String.fromCharCode(65 + colIdxFallback);
+      let colLetter = '';
+      const rIdx = openTag.indexOf(' r="');
+      if (rIdx !== -1) {
+        let p = rIdx + 4;
+        while (p < openTag.length) {
+          const code = openTag.charCodeAt(p);
+          if (code >= 65 && code <= 90) { colLetter += openTag[p]; p++; }
+          else break;
+        }
+      }
+      if (!colLetter) colLetter = String.fromCharCode(65 + colIdxFallback);
       colIdxFallback++;
 
       if (headerChecked && colLetter !== nameCol && colLetter !== priceCol && colLetter !== stockCol && colLetter !== skuCol) {
@@ -6212,8 +6224,12 @@ function parsePriceWorksheetRows(sheetXml, sharedStrings) {
         continue;
       }
 
-      const tMatch = openTag.match(/\bt="([^"]+)"/);
-      const cellType = tMatch ? tMatch[1] : '';
+      const tIdx = openTag.indexOf(' t="');
+      let cellType = '';
+      if (tIdx !== -1) {
+        const tEnd = openTag.indexOf('"', tIdx + 4);
+        if (tEnd !== -1) cellType = openTag.slice(tIdx + 4, tEnd);
+      }
       const inner = sheetXml.slice(cTagEnd + 1, cClose);
 
       let val = '';
@@ -6352,9 +6368,17 @@ async function handlePriceDbUpload(e) {
 
     let rows = [];
     let sheetName = file.name;
+    let uploadedMeta = null;
     if (ext === 'xlsx') {
       const buf = await file.arrayBuffer();
       sharedBuffer = buf;
+      const signature = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+      if (buf.byteLength < 4 || signature[0] !== 0x50 || signature[1] !== 0x4b) {
+        throw new Error('File không đúng định dạng XLSX. Hãy chọn file .xlsx gốc.');
+      }
+      overlayTitle.textContent = `Đang tải ${file.name} lên dữ liệu dùng chung...`;
+      uploadedMeta = await uploadSharedFileToKV('price', buf, file.name);
+      overlayTitle.textContent = `Đang phân tích Excel (${file.name})...`;
       const res = await parsePriceXlsxFile(buf);
       rows = res.rows;
       sheetName = res.sheetName;
@@ -6392,8 +6416,12 @@ async function handlePriceDbUpload(e) {
 
     if (rows.length > 0) {
       await buildPriceDbIndexes(rows);
-      await saveSharedPriceDataset(rows, sharedBuffer, file.name);
-      renderProductControl();
+      await saveSharedPriceDataset(rows, sharedBuffer, file.name, uploadedMeta);
+      if (document.getElementById('tab5')?.classList.contains('active')) {
+        renderProductControl();
+      } else {
+        setTimeout(renderProductControl, 50);
+      }
       showToast(`Đã cập nhật ${PRICE_LIST.length.toLocaleString('en-US')} mã từ "${sheetName}" – dùng chung cho 4 tab!`);
       if (document.getElementById('t3SearchInput').value.trim()) {
         runTab3Search();
