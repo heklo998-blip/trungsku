@@ -3670,6 +3670,99 @@ function parseWorksheetPairs(sheetXml, sharedStrings) {
   return pairs;
 }
 
+// Fast path: read each worksheet row/cell once for both SKU indexing and tab-5 product data.
+function parseWorksheetDataOnce(sheetXml, sharedStrings) {
+  const pairs = [], productRows = [];
+  let pos = sheetXml.indexOf('<sheetData');
+  if (pos < 0) return { pairs, productRows };
+  const len = sheetXml.length;
+  let pairHeaderChecked = false, nameCol = 'A', skuCol = 'B';
+  let productHeaderFound = false, pSku = '', pName = '', pLink = '', pGroup = '';
+  while (pos < len) {
+    const rs = sheetXml.indexOf('<row', pos);
+    if (rs < 0) break;
+    const reTag = sheetXml.indexOf('>', rs);
+    if (reTag < 0) break;
+    if (sheetXml[reTag - 1] === '/') { pos = reTag + 1; continue; }
+    const re = sheetXml.indexOf('</row>', reTag);
+    if (re < 0) break;
+    const row = Object.create(null);
+    let cp = reTag + 1, fallback = 0;
+    while (cp < re) {
+      const cs = sheetXml.indexOf('<c', cp);
+      if (cs < 0 || cs >= re) break;
+      const next = sheetXml[cs + 2];
+      if (next !== ' ' && next !== '>') { cp = cs + 2; continue; }
+      const ceTag = sheetXml.indexOf('>', cs);
+      if (ceTag < 0 || ceTag >= re) break;
+      const open = sheetXml.slice(cs, ceTag + 1);
+      const ref = (open.match(/\br="([A-Z]+)\d+"/) || [])[1] || String.fromCharCode(65 + fallback);
+      fallback++;
+      if (open[open.length - 2] === '/') { cp = ceTag + 1; continue; }
+      const ce = sheetXml.indexOf('</c>', ceTag);
+      if (ce < 0 || ce > re) break;
+      const type = (open.match(/\bt="([^"]+)"/) || [])[1] || '';
+      const inner = sheetXml.slice(ceTag + 1, ce);
+      let value = '';
+      if (type === 'inlineStr') value = extractInlineStrText(inner);
+      else {
+        const vs = inner.indexOf('<v>');
+        if (vs >= 0) {
+          const ve = inner.indexOf('</v>', vs + 3);
+          if (ve >= 0) {
+            const raw = inner.slice(vs + 3, ve);
+            if (type === 's') { const ix = parseInt(raw, 10); value = ix >= 0 && ix < sharedStrings.length ? sharedStrings[ix] : ''; }
+            else value = decodeXmlEntities(raw);
+          }
+        }
+      }
+      if (value !== '') row[ref] = value;
+      cp = ce + 4;
+    }
+    const keys = Object.keys(row);
+    if (keys.length) {
+      if (!pairHeaderChecked) {
+        pairHeaderChecked = true;
+        let fn = '', fs = '';
+        for (const k of keys) {
+          const v = String(row[k]).trim().toLowerCase();
+          if (!fn && (v.includes('tên hàng') || v.includes('ten hang') || v === 'tên sản phẩm' || v === 'name')) fn = k;
+          else if (!fs && (v.includes('mã hàng') || v.includes('ma hang') || v === 'sku' || v === 'mã sku')) fs = k;
+        }
+        if (fn && fs) { nameCol = fn; skuCol = fs; }
+        else if (String(row[nameCol] || '').toLowerCase().includes('tên hàng')) {
+          // Preserve the original parser's header-row skip.
+        } else {
+          const n = String(row[nameCol] || '').trim(), c = String(row[skuCol] || '').trim();
+          if (n || c) pairs.push([n, c]);
+        }
+      } else {
+        const n = String(row[nameCol] || '').trim(), c = String(row[skuCol] || '').trim();
+        if (n || c) pairs.push([n, c]);
+      }
+
+      if (!productHeaderFound) {
+        let hs = '', hn = '', hl = '', hg = '';
+        for (const k of keys) {
+          const h = pcNormHeader(row[k]);
+          if (!hs && (h === 'sku' || h.includes('ma hang') || h.includes('ma sku'))) hs = k;
+          if (!hn && (h.includes('ten hang') || h.includes('ten san pham') || h === 'name')) hn = k;
+          if (!hl && (h.includes('link') || h === 'url' || h.includes('duong dan'))) hl = k;
+          if (!hg && (h === 'nhom hang' || h.includes('nhom hang') || h === 'product group')) hg = k;
+        }
+        if (hs && (hl || hg)) { productHeaderFound = true; pSku = hs; pName = hn; pLink = hl; pGroup = hg; }
+      } else {
+        const sku = String(row[pSku] || '').trim(), name = String(row[pName] || '').trim();
+        const link = pLink ? String(row[pLink] || '').trim() : '';
+        const group = pGroup ? String(row[pGroup] || '').trim() : '';
+        if (sku || name) productRows.push({ sku, name, link, group });
+      }
+    }
+    pos = re + 6;
+  }
+  return { pairs, productRows };
+}
+
 async function parseXlsxFile(arrayBuffer) {
   const zip = parseZipCentralDirectory(arrayBuffer);
   const wbXml = await zip.readEntryText('xl/workbook.xml');
@@ -3733,8 +3826,8 @@ async function parseXlsxFile(arrayBuffer) {
   const sheetXml = await zip.readEntryText(chosenSheet.path);
   if (!sheetXml) throw new Error('Không tìm thấy dữ liệu sheet trong file Excel.');
 
-  const pairs = parseWorksheetPairs(sheetXml, sharedStrings);
-  const productRows = parseProductWorksheetRows(sheetXml, sharedStrings);
+  // Parse the large worksheet once instead of scanning/decompressing its XML twice.
+  const { pairs, productRows } = parseWorksheetDataOnce(sheetXml, sharedStrings);
   return { pairs, productRows, sheetName: chosenSheet.name };
 }
 
