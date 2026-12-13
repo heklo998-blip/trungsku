@@ -3365,25 +3365,28 @@ window.addEventListener('DOMContentLoaded', async () => {
   let localCache = null;
   try {
     // Cloud-first: every browser checks the shared KV source before using its local cache.
-    // This prevents a stale IndexedDB copy from hiding newer shared files on another device.
+    // This prevents stale IndexedDB data from appearing as the current shared dataset.
     try {
       const shared = await readSharedDatasetFromKV();
       if (shared && (shared.pairs || shared.priceRows)) {
-        localCache = { ...(await readSkuMasterCache() || {}), ...shared };
-        await saveSkuMasterCache(localCache);
-        window.__skuMasterUnifiedCache = localCache;
-        if (localCache.pairs) await buildIndexes(localCache.pairs);
-        if (localCache.priceRows) await buildPriceDbIndexes(localCache.priceRows);
+        await saveSkuMasterCache(shared);
+        window.__skuMasterUnifiedCache = shared;
+        if (shared.pairs) await buildIndexes(shared.pairs);
+        if (shared.priceRows) await buildPriceDbIndexes(shared.priceRows);
         setTimeout(renderProductControl, 0);
-        publishSharedFilesToTab4(localCache);
-        showToast('Đã tải dữ liệu dùng chung mới nhất từ Cloudflare.');
+        publishSharedFilesToTab4(shared);
+        if (!shared.pairs || !shared.priceRows) {
+          showToast('Đã tải dữ liệu dùng chung từ Cloudflare. Còn thiếu một file nguồn.');
+        } else {
+          showToast('Đã tải dữ liệu dùng chung mới nhất từ Cloudflare.');
+        }
         return;
       }
     } catch (cloudErr) {
-      console.warn('Không tải được dữ liệu dùng chung từ Cloudflare KV:', cloudErr);
+      console.warn('Không đọc được dữ liệu dùng chung từ Cloudflare KV:', cloudErr);
     }
 
-    // Fallback only when the shared cloud source is unavailable or empty.
+    // Fallback only: use this browser's IndexedDB if Cloudflare cannot provide data.
     localCache = await readSkuMasterCache();
     if (localCache && (localCache.pairs || localCache.priceRows)) {
       if (localCache.pairs) await buildIndexes(localCache.pairs);
@@ -3391,10 +3394,10 @@ window.addEventListener('DOMContentLoaded', async () => {
       window.__skuMasterUnifiedCache = localCache;
       setTimeout(renderProductControl, 0);
       publishSharedFilesToTab4(localCache);
-      showToast('Đang dùng dữ liệu lưu trên máy; chưa lấy được dữ liệu chung từ Cloudflare.');
+      showToast('Không kết nối được dữ liệu chung; đang dùng dữ liệu lưu trên máy này.');
     } else {
       document.getElementById('dbCountText').textContent = 'Chưa nạp dữ liệu gốc';
-      showToast('Chưa có dữ liệu chung trên Cloudflare. Hãy nạp file SKU và Giá vật tư.');
+      showToast('Chưa có dữ liệu dùng chung. Hãy nạp file SKU và file Giá vật tư.');
     }
   } catch (err) {
     console.error(err);
